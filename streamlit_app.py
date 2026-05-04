@@ -10,13 +10,41 @@ The UI directly imports and calls the backend logic — no HTTP needed.
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import time
+from logging.handlers import TimedRotatingFileHandler
 
 import streamlit as st
 
 sys.path.insert(0, os.path.dirname(__file__))
+
+# Configure logging BEFORE any imports that use logger
+log_format = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
+handlers = [
+    logging.StreamHandler(),  # Console
+    TimedRotatingFileHandler(
+        filename="aeo_analyzer.log",
+        when="midnight",
+        interval=1,
+        backupCount=7,  # Keep 7 days
+        encoding="utf-8",
+    ),
+]
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=log_format,
+    handlers=handlers,
+    force=True,  # Override any existing config
+)
+
+# Suppress noisy third-party library logs
+logging.getLogger("ddgs.ddgs").setLevel(logging.WARNING)
+logging.getLogger("primp").setLevel(logging.WARNING)
+
+logger = logging.getLogger(__name__)
 
 # ── Page config (must be first Streamlit call) ────────────────────────────────
 st.set_page_config(
@@ -216,6 +244,7 @@ label, .stTextInput label, .stTextArea label {
 .model-card.gpt::before   { background: linear-gradient(90deg, #10a37f, #00ff9f); }
 .model-card.claude::before { background: linear-gradient(90deg, #cc785c, #ff6b35); }
 .model-card.gemini::before { background: linear-gradient(90deg, #4285f4, #a855f7); }
+.model-card.ddg::before    { background: linear-gradient(90deg, #de5833, #ff6f61); }
 
 .model-name {
     font-family: 'Space Mono', monospace;
@@ -280,6 +309,16 @@ label, .stTextInput label, .stTextArea label {
 }
 .product-name-cell { font-size: 13px; font-weight: 500; }
 .product-name-cell.target { color: var(--accent); font-weight: 700; }
+.product-name-cell a {
+    color: inherit;
+    text-decoration: underline;
+    text-decoration-color: var(--accent);
+    transition: all 0.2s ease;
+}
+.product-name-cell a:hover {
+    color: var(--accent);
+    text-decoration-color: var(--accent);
+}
 .model-tag {
     font-family: 'Space Mono', monospace;
     font-size: 10px;
@@ -291,6 +330,7 @@ label, .stTextInput label, .stTextArea label {
 .model-tag.gpt    { color: #10a37f; border-color: rgba(16,163,127,0.4); background: rgba(16,163,127,0.1); }
 .model-tag.claude { color: #cc785c; border-color: rgba(204,120,92,0.4); background: rgba(204,120,92,0.1); }
 .model-tag.gemini { color: #4285f4; border-color: rgba(66,133,244,0.4); background: rgba(66,133,244,0.1); }
+.model-tag.ddg    { color: #de5833; border-color: rgba(222,88,51,0.4); background: rgba(222,88,51,0.1); }
 
 /* ── Section heading ── */
 .section-heading {
@@ -343,15 +383,17 @@ from graph import run_orchestrator
 from models import InputSchema
 from normalizer import find_rank, is_match
 from scorer import compute_score, interpret_score
+from intent_validator import validate_intent, get_example_queries
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 MOCK_MODE = os.getenv("MOCK_AGENTS", "0") == "1"
 
 MODEL_META = {
-    "gpt":    {"label": "GPT-4o-mini",        "icon": "🟢", "class": "gpt"},
-    "claude": {"label": "Claude Haiku",        "icon": "🟠", "class": "claude"},
-    "gemini": {"label": "Gemini 1.5 Flash",    "icon": "🔵", "class": "gemini"},
+    "gpt":        {"label": "GPT-4o-mini",        "icon": "🟢", "class": "gpt"},
+    "claude":     {"label": "Claude Haiku",       "icon": "🟠", "class": "claude"},
+    "gemini":     {"label": "Gemini 1.5 Flash",   "icon": "🔵", "class": "gemini"},
+    "duckduckgo": {"label": "DuckDuckGo",         "icon": "🔍", "class": "ddg"},
 }
 
 def score_color(score: float) -> str:
@@ -391,187 +433,279 @@ col1, col2 = st.columns([3, 2])
 with col1:
     query = st.text_input(
         "Search Query",
-        value="best magnesium supplement for seniors",
+        value="best diabetic supplement for seniors",
         placeholder="e.g. best protein powder for muscle building",
-        help="The question a customer might ask an AI assistant",
+        help="Product recommendation query (e.g., 'best X for Y', 'top Z', 'compare A and B')",
     )
 with col2:
     product = st.text_input(
         "Your Product",
-        value="XYZ Magnesium Capsules",
+        value="Nature Made Diabetes Health Pack",
         placeholder="e.g. MyBrand Protein Plus",
         help="Exact product name to track across AI models",
     )
 
 competitors_raw = st.text_input(
     "Competitors (comma-separated, optional)",
-    value="ABC Magnesium, DEF Magnesium",
+    value="",
     placeholder="Competitor A, Competitor B",
 )
 
-run_btn = st.button("▶ Run AEO Analysis", use_container_width=True)
+run_btn = st.button("Run AEO Analysis", use_container_width=True)
+
+with st.expander("Example Queries", expanded=False):
+    st.markdown("**Valid product recommendation queries:**")
+    for example in get_example_queries()[:4]:
+        st.markdown(f"- {example}")
+    st.markdown("\n**Note:** Queries must be product recommendations. Factual questions, coding queries, and math problems are not supported.")
 
 # ── Analysis ──────────────────────────────────────────────────────────────────
 
 if run_btn:
-    # Validate
-    competitors = [c.strip() for c in competitors_raw.split(",") if c.strip()] if competitors_raw else []
+    with st.spinner("Analyzing..."):
+        # Show immediate feedback
+        status_placeholder = st.empty()
+        status_placeholder.info("🔄 Starting analysis...")
 
-    try:
-        validated = InputSchema(query=query, product=product, competitors=competitors)
-    except Exception as e:
-        st.error(f"❌ Input validation error: {e}")
-        st.stop()
+        competitors = [c.strip() for c in competitors_raw.split(",") if c.strip()] if competitors_raw else []
 
-    # Progress
-    progress_bar = st.progress(0, text="Initializing parallel LLM queries…")
-    status = st.empty()
+        status_placeholder.info("🔄 Validating request...")
+        is_valid, error_msg = validate_intent(query, product, mode="permissive", competitors=competitors)
 
-    with st.spinner(""):
+        if not is_valid:
+            st.error(error_msg)
+            st.info("**Tip:** Ensure query, product, and competitors align. Product must match query category.")
+            st.stop()
+
+        try:
+            validated = InputSchema(query=query, product=product, competitors=competitors)
+        except Exception as e:
+            st.error(f"❌ Input validation error: {e}")
+            st.stop()
+
+        # Clear initial status and show progress
+        status_placeholder.empty()
+
+        # Progress
+        progress_bar = st.progress(0, text="Initializing parallel LLM queries…")
+        status = st.empty()
         t0 = time.time()
-        status.markdown("🔄 Querying GPT · Claude · Gemini in parallel…")
+        logger.info("Starting analysis: query=%r product=%r", validated.query, validated.product)
+        status.markdown("🔄 Querying GPT · Claude · Gemini · DuckDuckGo in parallel…")
         progress_bar.progress(20, text="Querying LLMs…")
 
         model_outputs = run_orchestrator(validated.query)
+        logger.info("Orchestrator complete: %d models responded", len(model_outputs))
         progress_bar.progress(70, text="Normalizing & ranking…")
 
         # Compute ranks
         ranks = []
         ranked_results = {}
-        for model_name in ["gpt", "claude", "gemini"]:
+        for model_name in ["gpt", "claude", "gemini", "duckduckgo"]:
             results = model_outputs.get(model_name, [])
             rank = find_rank(results, validated.product)
             ranks.append(rank)
             ranked_results[model_name] = {"rank": rank, "results": results}
+            logger.info("Model %s: returned %d results, rank=%s", model_name, len(results), rank)
 
         scoring = compute_score(ranks)
         label, description = interpret_score(scoring.score)
         elapsed = time.time() - t0
 
+        logger.info(
+            "Analysis complete: visibility=%.1f%% avg_rank=%s score=%.1f (%s) elapsed=%.1fs",
+            scoring.visibility, scoring.avg_rank, scoring.score, label, elapsed
+        )
+
         progress_bar.progress(100, text="Done!")
         time.sleep(0.3)
 
-    progress_bar.empty()
-    status.empty()
+        progress_bar.empty()
+        status.empty()
 
-    # ── Score Section ─────────────────────────────────────────────────────────
-    col_score = score_color(scoring.score)
-    grad = score_gradient(scoring.score)
+        # ── Score Section ─────────────────────────────────────────────────────────
+        col_score = score_color(scoring.score)
+        grad = score_gradient(scoring.score)
 
-    st.markdown('<div class="section-heading">Analysis Results</div>', unsafe_allow_html=True)
+        st.markdown('<div class="section-heading">Analysis Results</div>', unsafe_allow_html=True)
 
-    st.markdown(f"""
-    <div class="score-section">
-        <div class="score-ring-wrap">
-            <div class="score-ring-label">AEO Score</div>
-            <div class="score-number" style="background:{grad};-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;">
-                {int(scoring.score)}
+        st.markdown(f"""
+        <div class="score-section">
+            <div class="score-ring-wrap">
+                <div class="score-ring-label">AEO Score</div>
+                <div class="score-number" style="background:{grad};-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;">
+                    {int(scoring.score)}
+                </div>
+                <div class="score-sub">{label}</div>
             </div>
-            <div class="score-sub">{label}</div>
+            <div style="width:1px;height:80px;background:var(--border);"></div>
+            <div class="stat-block">
+                <div class="stat-value" style="color:var(--accent);">{scoring.visibility:.0f}%</div>
+                <div class="stat-label">Visibility</div>
+            </div>
+            <div style="width:1px;height:80px;background:var(--border);"></div>
+            <div class="stat-block">
+                <div class="stat-value" style="color:var(--accent3);">#{int(scoring.avg_rank) if scoring.avg_rank else "—"}</div>
+                <div class="stat-label">Avg Rank</div>
+            </div>
+            <div style="width:1px;height:80px;background:var(--border);"></div>
+            <div class="stat-block">
+                <div class="stat-value" style="color:var(--muted);">{elapsed:.1f}s</div>
+                <div class="stat-label">Response Time</div>
+            </div>
         </div>
-        <div style="width:1px;height:80px;background:var(--border);"></div>
-        <div class="stat-block">
-            <div class="stat-value" style="color:var(--accent);">{scoring.visibility:.0f}%</div>
-            <div class="stat-label">Visibility</div>
-        </div>
-        <div style="width:1px;height:80px;background:var(--border);"></div>
-        <div class="stat-block">
-            <div class="stat-value" style="color:var(--accent3);">#{int(scoring.avg_rank) if scoring.avg_rank else "—"}</div>
-            <div class="stat-label">Avg Rank</div>
-        </div>
-        <div style="width:1px;height:80px;background:var(--border);"></div>
-        <div class="stat-block">
-            <div class="stat-value" style="color:var(--muted);">{elapsed:.1f}s</div>
-            <div class="stat-label">Response Time</div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
+        """, unsafe_allow_html=True)
 
-    # Interpretation
-    st.info(f"**{label}** — {description}", icon="💡")
+        # Interpretation
+        st.info(f"**{label}** — {description}", icon="💡")
 
-    # ── Per-model cards ───────────────────────────────────────────────────────
-    st.markdown('<div class="section-heading">Per-Model Rankings</div>', unsafe_allow_html=True)
+        # ── SEO vs AEO Comparison ─────────────────────────────────────────────────
+        st.markdown('<div class="section-heading">SEO vs AEO Analysis</div>', unsafe_allow_html=True)
 
-    card_cols = st.columns(3)
-    for i, model_name in enumerate(["gpt", "claude", "gemini"]):
-        meta = MODEL_META[model_name]
-        rank = ranked_results[model_name]["rank"]
-        total = len(ranked_results[model_name]["results"])
+        # Split AI models vs Traditional search
+        ai_models = ["gpt", "claude", "gemini"]
+        ai_ranks = [ranked_results[m]["rank"] for m in ai_models]
+        seo_ranks = [ranked_results["duckduckgo"]["rank"]]
 
-        rank_display = f"#{rank}" if rank else "N/A"
-        rank_class   = "found" if rank else "missed"
-        rank_sub     = f"out of {total} results" if rank else "not mentioned"
+        ai_scoring = compute_score(ai_ranks)
+        seo_scoring = compute_score(seo_ranks)
 
-        with card_cols[i]:
+        col_seo_aeo = st.columns(2)
+        with col_seo_aeo[0]:
             st.markdown(f"""
-            <div class="model-card {meta['class']}">
-                <div class="model-name">{meta['icon']} {meta['label']}</div>
-                <div class="model-rank {rank_class}">{rank_display}</div>
-                <div class="model-rank-label">{rank_sub}</div>
+            <div style="background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:1.5rem;">
+                <div style="font-family:'Space Mono',monospace;font-size:11px;letter-spacing:2px;text-transform:uppercase;color:var(--muted);margin-bottom:0.75rem;">
+                    🤖 AEO Score (AI Search)
+                </div>
+                <div style="font-size:3rem;font-weight:800;color:{score_color(ai_scoring.score)};">
+                    {int(ai_scoring.score)}
+                </div>
+                <div style="font-size:11px;color:var(--muted);margin-top:4px;">
+                    Visibility in AI assistants (GPT, Claude, Gemini)
+                </div>
             </div>
             """, unsafe_allow_html=True)
 
-    # ── Full ranked lists ─────────────────────────────────────────────────────
-    st.markdown('<div class="section-heading">Detailed Ranked Lists</div>', unsafe_allow_html=True)
+        with col_seo_aeo[1]:
+            st.markdown(f"""
+            <div style="background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:1.5rem;">
+                <div style="font-family:'Space Mono',monospace;font-size:11px;letter-spacing:2px;text-transform:uppercase;color:var(--muted);margin-bottom:0.75rem;">
+                    🔍 SEO Score (Traditional Search)
+                </div>
+                <div style="font-size:3rem;font-weight:800;color:{score_color(seo_scoring.score)};">
+                    {int(seo_scoring.score)}
+                </div>
+                <div style="font-size:11px;color:var(--muted);margin-top:4px;">
+                    Visibility in web search (DuckDuckGo)
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
 
-    tab_labels = [f"{MODEL_META[m]['icon']} {MODEL_META[m]['label']}" for m in ["gpt", "claude", "gemini"]]
-    tabs = st.tabs(tab_labels)
+        # Gap analysis
+        gap = seo_scoring.score - ai_scoring.score
 
-    for i, model_name in enumerate(["gpt", "claude", "gemini"]):
-        with tabs[i]:
-            results = ranked_results[model_name]["results"]
+        # Special case: both invisible
+        if ai_scoring.score == 0 and seo_scoring.score == 0:
+            st.error("❌ **Invisible Everywhere**: Your product is not recommended by AI assistants OR traditional search. Critical optimization needed for both SEO and AEO.")
+        elif abs(gap) > 20:
+            if gap > 0:
+                gap_msg = f"⚠️ **SEO/AEO Gap Detected**: Your product ranks well in traditional search (+{gap:.0f} points) but is underperforming in AI recommendations. Consider optimizing for AI-powered search."
+                st.warning(gap_msg)
+            else:
+                gap_msg = f"⚠️ **Reverse Gap**: Your product appears in AI search (+{abs(gap):.0f} points) but is weak in traditional search. Strengthen your SEO strategy."
+                st.warning(gap_msg)
+        else:
+            st.success("✅ **Balanced Performance**: Your product has consistent visibility across both traditional and AI-powered search channels.")
+
+        # ── Per-model cards ───────────────────────────────────────────────────────
+        st.markdown('<div class="section-heading">Per-Model Rankings</div>', unsafe_allow_html=True)
+
+        card_cols = st.columns(4)
+        for i, model_name in enumerate(["gpt", "claude", "gemini", "duckduckgo"]):
             meta = MODEL_META[model_name]
+            rank = ranked_results[model_name]["rank"]
+            total = len(ranked_results[model_name]["results"])
 
-            if not results:
-                st.warning(f"No results returned by {meta['label']}")
-                continue
+            rank_display = f"#{rank}" if rank else "N/A"
+            rank_class   = "found" if rank else "missed"
+            rank_sub     = f"out of {total} results" if rank else "not mentioned"
 
-            # Header
-            st.markdown(f"""
-            <div class="ranked-table">
-                <div class="ranked-table-header">
-                    <span>Rank</span><span>Product</span><span>Model</span>
+            with card_cols[i]:
+                st.markdown(f"""
+                <div class="model-card {meta['class']}">
+                    <div class="model-name">{meta['icon']} {meta['label']}</div>
+                    <div class="model-rank {rank_class}">{rank_display}</div>
+                    <div class="model-rank-label">{rank_sub}</div>
                 </div>
-            """, unsafe_allow_html=True)
+                """, unsafe_allow_html=True)
 
-            rows_html = ""
-            for item in sorted(results, key=lambda x: x["rank"]):
-                is_target = is_match(validated.product, item["product_name"])
-                row_class = "ranked-row target-row" if is_target else "ranked-row"
-                name_class = "product-name-cell target" if is_target else "product-name-cell"
-                target_star = " ★" if is_target else ""
+        # ── Full ranked lists ─────────────────────────────────────────────────────
+        st.markdown('<div class="section-heading">Detailed Ranked Lists</div>', unsafe_allow_html=True)
 
-                rows_html += f"""
-                <div class="{row_class}">
-                    <span class="rank-badge">#{item['rank']}</span>
-                    <span class="{name_class}">{item['product_name']}{target_star}</span>
-                    <span class="model-tag {meta['class']}">{meta['label']}</span>
-                </div>
-                """
+        tab_labels = [f"{MODEL_META[m]['icon']} {MODEL_META[m]['label']}" for m in ["gpt", "claude", "gemini", "duckduckgo"]]
+        tabs = st.tabs(tab_labels)
 
-            st.markdown(rows_html + "</div>", unsafe_allow_html=True)
+        for i, model_name in enumerate(["gpt", "claude", "gemini", "duckduckgo"]):
+            with tabs[i]:
+                results = ranked_results[model_name]["results"]
+                meta = MODEL_META[model_name]
 
-            # Reason popover (expandable)
-            with st.expander("View LLM reasoning"):
+                if not results:
+                    st.warning(f"No results returned by {meta['label']}")
+                    continue
+
+                # Header
+                st.markdown(f"""
+                <div class="ranked-table">
+                    <div class="ranked-table-header">
+                        <span>Rank</span><span>Product</span><span>Model</span>
+                    </div>
+                """, unsafe_allow_html=True)
+
+                rows_html = ""
                 for item in sorted(results, key=lambda x: x["rank"]):
                     is_target = is_match(validated.product, item["product_name"])
-                    prefix = "⭐ " if is_target else f"#{item['rank']} "
-                    st.markdown(f"**{prefix}{item['product_name']}**: {item.get('reason', 'No reason given')}")
+                    row_class = "ranked-row target-row" if is_target else "ranked-row"
+                    name_class = "product-name-cell target" if is_target else "product-name-cell"
+                    target_star = " ★" if is_target else ""
 
-    # ── JSON output ───────────────────────────────────────────────────────────
-    st.markdown('<div class="section-heading">Raw JSON Output</div>', unsafe_allow_html=True)
-    with st.expander("View API response JSON"):
-        import json
-        output = {
-            "query": validated.query,
-            "product": validated.product,
-            "models": {m: {"rank": ranked_results[m]["rank"]} for m in ["gpt", "claude", "gemini"]},
-            "visibility": scoring.visibility,
-            "avg_rank": scoring.avg_rank,
-            "score": scoring.score,
-        }
-        st.code(json.dumps(output, indent=2), language="json")
+                    # Make product name clickable if source_url exists (from DuckDuckGo)
+                    source_url = item.get("source_url", "")
+                    if source_url:
+                        product_display = f'<a href="{source_url}" target="_blank" style="color:inherit;text-decoration:underline;text-decoration-color:var(--accent);">{item["product_name"]}</a>'
+                    else:
+                        product_display = item["product_name"]
+
+                    rows_html += f"""
+                    <div class="{row_class}">
+                        <span class="rank-badge">#{item['rank']}</span>
+                        <span class="{name_class}">{product_display}{target_star}</span>
+                        <span class="model-tag {meta['class']}">{meta['label']}</span>
+                    </div>
+                    """
+
+                st.markdown(rows_html + "</div>", unsafe_allow_html=True)
+
+                # Reason popover (expandable)
+                with st.expander("View LLM reasoning"):
+                    for item in sorted(results, key=lambda x: x["rank"]):
+                        is_target = is_match(validated.product, item["product_name"])
+                        prefix = "⭐ " if is_target else f"#{item['rank']} "
+                        st.markdown(f"**{prefix}{item['product_name']}**: {item.get('reason', 'No reason given')}")
+
+        # ── JSON output ───────────────────────────────────────────────────────────
+        st.markdown('<div class="section-heading">Raw JSON Output</div>', unsafe_allow_html=True)
+        with st.expander("View API response JSON"):
+            import json
+            output = {
+                "query": validated.query,
+                "product": validated.product,
+                "models": {m: {"rank": ranked_results[m]["rank"]} for m in ["gpt", "claude", "gemini", "duckduckgo"]},
+                "visibility": scoring.visibility,
+                "avg_rank": scoring.avg_rank,
+                "score": scoring.score,
+            }
+            st.code(json.dumps(output, indent=2), language="json")
 
 # ── Footer ────────────────────────────────────────────────────────────────────
 st.markdown("""

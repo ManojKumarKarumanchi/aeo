@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from logging.handlers import TimedRotatingFileHandler
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
@@ -26,11 +27,31 @@ from graph import run_orchestrator
 from models import AnalyzeResponse, FinalScore, InputSchema, RankedResult
 from normalizer import find_rank
 from scorer import compute_score, interpret_score
+from intent_validator import validate_intent
+
+# Centralized logging: console + file with 7-day rotation
+log_format = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
+handlers = [
+    logging.StreamHandler(),  # Console
+    TimedRotatingFileHandler(
+        filename="aeo_analyzer.log",
+        when="midnight",
+        interval=1,
+        backupCount=7,  # Keep 7 days
+        encoding="utf-8",
+    ),
+]
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+    format=log_format,
+    handlers=handlers,
 )
+
+# Suppress noisy third-party library logs
+logging.getLogger("ddgs.ddgs").setLevel(logging.WARNING)
+logging.getLogger("primp").setLevel(logging.WARNING)
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -53,7 +74,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-SUPPORTED_MODELS = ["gpt", "claude", "gemini"]
+SUPPORTED_MODELS = ["gpt", "claude", "gemini", "duckduckgo"]
 
 # ---------------------------------------------------------------------------
 # Routes
@@ -75,12 +96,25 @@ def analyze(data: InputSchema):
     Run AEO analysis for the given query + target product.
 
     Steps:
+    0. Validate query intent (must be product recommendation)
     1. Fan out to GPT, Claude, Gemini in parallel via LangGraph
     2. Normalize product names and extract ranks
     3. Compute composite AEO score
     4. Return structured response
     """
-    logger.info("Analyze request: query=%r product=%r", data.query, data.product)
+    logger.info("Analyze request: query=%r product=%r competitors=%r", data.query, data.product, data.competitors)
+
+    is_valid, error_msg = validate_intent(data.query, data.product, mode="permissive", competitors=data.competitors)
+    if not is_valid:
+        logger.warning("Validation failed: %s", error_msg)
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "Invalid request",
+                "message": error_msg,
+                "hint": "Ensure query, product, and competitors are valid and coherent"
+            }
+        )
 
     try:
         model_outputs = run_orchestrator(data.query)

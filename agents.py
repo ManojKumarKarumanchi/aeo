@@ -16,10 +16,24 @@ import logging
 import os
 import re
 from typing import Any
+from urllib.parse import quote_plus
 
 from models import ModelResponse, ProductItem
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Helper: Generate search URL for product citations
+# ---------------------------------------------------------------------------
+
+def generate_search_url(product_name: str) -> str:
+    """
+    Generate a search URL for a product name (for citations/references).
+
+    Uses DuckDuckGo search for privacy and consistency.
+    """
+    encoded_query = quote_plus(product_name)
+    return f"https://duckduckgo.com/?q={encoded_query}"
 
 # ---------------------------------------------------------------------------
 # Prompt
@@ -27,6 +41,7 @@ logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
     "You are a neutral product recommendation engine. "
+    "Do not hallucinate or make up any answer"
     "Return ONLY valid JSON. No prose, no markdown fences, no explanation."
 )
 
@@ -82,7 +97,7 @@ def _extract_json_array(text: str) -> list[dict]:
 
 
 def _parse_and_validate(raw_text: str, model_name: str) -> ModelResponse:
-    """Parse raw LLM text into a validated ModelResponse."""
+    """Parse raw LLM text into a validated ModelResponse with search URLs."""
     items_raw = _extract_json_array(raw_text)
 
     validated_items: list[ProductItem] = []
@@ -110,26 +125,35 @@ def _empty_response(model_name: str, reason: str) -> ModelResponse:
 # ---------------------------------------------------------------------------
 
 def call_gpt(query: str) -> list[dict]:
-    """Call OpenAI GPT-4o-mini. Returns list of raw dicts."""
-    from openai import OpenAI
+    """Call Azure OpenAI GPT-5.1. Returns list of raw dicts."""
+    from openai import AzureOpenAI
 
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        return _empty_response("gpt", "OPENAI_API_KEY not set").results
+    endpoint = os.getenv("AZURE_AI_PROJECT_ENDPOINT")
+    api_key = os.getenv("AZURE_API_KEY")
+    deployment = os.getenv("AZURE_AI_MODEL_DEPLOYMENT_NAME")
+    api_version = os.getenv("AZURE_API_VERSION")
 
-    client = OpenAI(api_key=api_key)
+    if not endpoint or not api_key or not deployment or not api_version:
+        logger.error("Azure OpenAI config missing (endpoint, key, deployment, or version)")
+        return _empty_response("gpt", "Azure OpenAI configuration incomplete").model_dump()["results"]
+
+    client = AzureOpenAI(
+        azure_endpoint=endpoint,
+        api_key=api_key,
+        api_version=api_version,
+    )
     prompt = build_prompt(query)
 
     for attempt in range(2):  # 1 retry
         try:
             response = client.chat.completions.create(
-                model="gpt-4o-mini",
+                model=deployment,
                 messages=[
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": prompt},
                 ],
-                temperature=0.2,
-                max_tokens=800,
+                temperature=0.0,
+                max_completion_tokens=800,  # GPT-5.1 uses max_completion_tokens
             )
             raw = response.choices[0].message.content or ""
             parsed = _parse_and_validate(raw, "gpt")
@@ -145,25 +169,45 @@ def call_gpt(query: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def call_claude(query: str) -> list[dict]:
-    """Call Anthropic Claude. Returns list of raw dicts."""
-    import anthropic
+    """Call Anthropic Claude via AWS Bedrock. Returns list of raw dicts."""
+    import boto3
+    import json as json_lib
 
-    api_key = os.getenv("ANTHROPIC_API_KEY")
-    if not api_key:
-        return _empty_response("claude", "ANTHROPIC_API_KEY not set").results
+    model_id = os.getenv("CLAUDE_MODEL_ID")
+    aws_region = os.getenv("AWS_REGION")
+    aws_access_key = os.getenv("AWS_ACCESS_KEY_ID")
+    aws_secret_key = os.getenv("AWS_SECRET_ACCESS_KEY")
 
-    client = anthropic.Anthropic(api_key=api_key)
+    if not aws_access_key or not aws_secret_key or not model_id or not aws_region:
+        logger.error("AWS Bedrock config missing (credentials, model ID, or region)")
+        return _empty_response("claude", "AWS Bedrock configuration incomplete").model_dump()["results"]
+
+    # AWS Bedrock client
+    bedrock = boto3.client(
+        service_name="bedrock-runtime",
+        region_name=aws_region,
+        aws_access_key_id=aws_access_key,
+        aws_secret_access_key=aws_secret_key,
+    )
     prompt = build_prompt(query)
 
     for attempt in range(2):
         try:
-            message = client.messages.create(
-                model="claude-haiku-4-5-20251001",
-                max_tokens=800,
-                system=SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": prompt}],
+            body = json_lib.dumps({
+                "anthropic_version": "bedrock-2023-05-31",
+                "max_tokens": 800,
+                "system": SYSTEM_PROMPT,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.0,
+            })
+
+            response = bedrock.invoke_model(
+                modelId=model_id,
+                body=body,
             )
-            raw = message.content[0].text if message.content else ""
+
+            response_body = json_lib.loads(response["body"].read())
+            raw = response_body.get("content", [{}])[0].get("text", "")
             parsed = _parse_and_validate(raw, "claude")
             return [item.model_dump() for item in parsed.results]
         except Exception as e:
@@ -177,25 +221,24 @@ def call_claude(query: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def call_gemini(query: str) -> list[dict]:
-    """Call Google Gemini. Returns list of raw dicts."""
-    import google.generativeai as genai
+    """Call Google Gemini via new google-genai SDK. Returns list of raw dicts."""
+    from google import genai
 
     api_key = os.getenv("GOOGLE_API_KEY")
-    if not api_key:
-        return _empty_response("gemini", "GOOGLE_API_KEY not set").results
+    model_name = os.getenv("GOOGLE_GEMINI_MODEL")
 
-    genai.configure(api_key=api_key)
+    if not api_key or not model_name:
+        logger.error("Google Gemini config missing (API key or model name)")
+        return _empty_response("gemini", "Google Gemini configuration incomplete").model_dump()["results"]
+
+    client = genai.Client(api_key=api_key)
     prompt = f"{SYSTEM_PROMPT}\n\n{build_prompt(query)}"
 
     for attempt in range(2):
         try:
-            model = genai.GenerativeModel("gemini-1.5-flash")
-            response = model.generate_content(
-                prompt,
-                generation_config=genai.types.GenerationConfig(
-                    temperature=0.2,
-                    max_output_tokens=800,
-                ),
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
             )
             raw = response.text or ""
             parsed = _parse_and_validate(raw, "gemini")
@@ -204,6 +247,76 @@ def call_gemini(query: str) -> list[dict]:
             logger.warning("Gemini attempt %d failed: %s", attempt + 1, e)
 
     return _empty_response("gemini", "all retries exhausted").model_dump()["results"]
+
+
+# ---------------------------------------------------------------------------
+# DuckDuckGo Agent (Traditional Search)
+# ---------------------------------------------------------------------------
+
+def call_duckduckgo(query: str) -> list[dict]:
+    """
+    Call DuckDuckGo via LangChain wrapper and format results.
+    Returns list of raw dicts matching ProductItem schema + source_url.
+
+    This represents traditional SEO visibility vs AI-powered AEO.
+    """
+    try:
+        from langchain_community.tools import DuckDuckGoSearchResults
+
+        search = DuckDuckGoSearchResults(num_results=5)
+        result_text = search.invoke(query)
+
+        if not result_text or len(result_text.strip()) == 0:
+            logger.warning("DuckDuckGo returned empty results for: %s", query)
+            return []
+
+        # Parse structured results from LangChain
+        # Format: "snippet: ..., title: ..., link: ..."
+        results = []
+        current_result = {}
+
+        for line in result_text.split(", "):
+            line = line.strip()
+            if line.startswith("snippet:"):
+                if current_result:
+                    results.append(current_result)
+                current_result = {"snippet": line[8:].strip()}
+            elif line.startswith("title:"):
+                current_result["title"] = line[6:].strip()
+            elif line.startswith("link:"):
+                current_result["link"] = line[5:].strip()
+
+        if current_result:
+            results.append(current_result)
+
+        if not results:
+            logger.warning("DuckDuckGo parsing returned 0 results for: %s", query)
+            return []
+
+        products = []
+        for i, result in enumerate(results[:5], start=1):
+            title = result.get("title", "")
+            snippet = result.get("snippet", "")
+            url = result.get("link", "")
+
+            # Clean product name from title
+            product_name = title.split(" - ")[0].split(" | ")[0].split(" – ")[0].strip()
+            if not product_name:
+                product_name = f"Search Result {i}"
+
+            products.append({
+                "rank": i,
+                "product_name": product_name,
+                "reason": snippet[:100] if snippet else "Found in traditional search results",
+                "source_url": url,
+            })
+
+        logger.info("DuckDuckGo returned %d results via LangChain", len(products))
+        return products
+
+    except Exception as e:
+        logger.error("DuckDuckGo search failed: %s", e)
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -227,7 +340,7 @@ def call_mock(model_name: str, query: str, product_rank: int | None = None) -> l
         # Replace the slot at product_rank with the mock target
         base_products[product_rank - 1] = {
             "rank": product_rank,
-            "product_name": "XYZ Magnesium Capsules",
+            "product_name": "RediClinic Diabetic Care Capsules",
             "reason": "Popular among seniors for gentle formula.",
         }
 
@@ -238,6 +351,17 @@ def call_mock(model_name: str, query: str, product_rank: int | None = None) -> l
 # Agent registry — swap to mocks via env var MOCK_AGENTS=1
 # ---------------------------------------------------------------------------
 
+def call_duckduckgo_mock(query: str) -> list[dict]:
+    """Mock DuckDuckGo results for demo mode (traditional search)."""
+    return [
+        {"rank": 1, "product_name": "Amazon Best Seller Bundle", "reason": "Top-rated on Amazon with 4.8 stars", "source_url": "https://amazon.com/health"},
+        {"rank": 2, "product_name": "Walmart Health Pick", "reason": "Popular choice at Walmart stores", "source_url": "https://walmart.com/health"},
+        {"rank": 3, "product_name": "CVS Pharmacy Recommended", "reason": "Pharmacist recommended option", "source_url": "https://cvs.com/pharmacy"},
+        {"rank": 4, "product_name": "Target Wellness Choice", "reason": "Customer favorite in wellness category", "source_url": "https://target.com/wellness"},
+        {"rank": 5, "product_name": "Costco Member Exclusive", "reason": "High-value bulk option", "source_url": "https://costco.com/health"},
+    ]
+
+
 def get_agents() -> dict[str, Any]:
     """Return agent callables. Respects MOCK_AGENTS env var."""
     if os.getenv("MOCK_AGENTS", "0") == "1":
@@ -245,9 +369,11 @@ def get_agents() -> dict[str, Any]:
             "gpt": lambda q: call_mock("gpt", q, product_rank=2),
             "claude": lambda q: call_mock("claude", q, product_rank=None),
             "gemini": lambda q: call_mock("gemini", q, product_rank=3),
+            "duckduckgo": call_duckduckgo_mock,
         }
     return {
         "gpt": call_gpt,
         "claude": call_claude,
         "gemini": call_gemini,
+        "duckduckgo": call_duckduckgo,
     }

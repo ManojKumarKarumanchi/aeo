@@ -13,3 +13,4 @@ dist/
 lib/
 .vscode/
 problem-statement.txt
+*.log

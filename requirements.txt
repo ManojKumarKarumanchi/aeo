@@ -1,5 +1,6 @@
 langgraph
 langchain
+langchain-community
 pydantic
 fastapi
 uvicorn[standard]
@@ -7,9 +8,16 @@ streamlit
 python-dotenv
 openai
 anthropic
-google-generativeai
+google-genai
+azure-identity
 pytest
 pytest-asyncio
 httpx
 python-multipart
 asyncio
+boto3
+botocore
+ddgs
+duckduckgo-search                                                                        
+langchain-community                                                                      
+langchain-classic                                                                        

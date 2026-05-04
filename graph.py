@@ -83,13 +83,14 @@ def build_graph() -> StateGraph:
     Construct the LangGraph StateGraph with parallel agent nodes.
 
     Topology:
-      START → gpt_node   ↘
-      START → claude_node → END   (all three fan out from START, merge at END)
-      START → gemini_node ↗
+      START → gpt_node      ↘
+      START → claude_node    → END   (all four fan out from START, merge at END)
+      START → gemini_node   ↗
+      START → duckduckgo_node ↗
     """
     builder = StateGraph(OrchestratorState)
 
-    model_names = ["gpt", "claude", "gemini"]
+    model_names = ["gpt", "claude", "gemini", "duckduckgo"]
 
     for name in model_names:
         builder.add_node(name, _make_node(name))
@@ -139,7 +140,7 @@ def run_orchestrator(query: str) -> dict[str, list[dict]]:
     agent_results: list[AgentResult] = final_state.get("agent_results", [])
 
     # Flatten list of AgentResult into {model_name: results}
-    output: dict[str, list[dict]] = {"gpt": [], "claude": [], "gemini": []}
+    output: dict[str, list[dict]] = {"gpt": [], "claude": [], "gemini": [], "duckduckgo": []}
     for ar in agent_results:
         output[ar["model"]] = ar["results"]
 
