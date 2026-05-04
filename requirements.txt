@@ -1,0 +1,15 @@
+langgraph
+langchain
+pydantic
+fastapi
+uvicorn[standard]
+streamlit
+python-dotenv
+openai
+anthropic
+google-generativeai
+pytest
+pytest-asyncio
+httpx
+python-multipart
+asyncio
